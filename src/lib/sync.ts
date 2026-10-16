@@ -49,6 +49,7 @@ function buildEventBody(game: {
 
   return {
     id: buildSteamEventId(game.appId),
+    status: "confirmed",
     summary: game.name,
     description: descriptionLines.join("\n"),
     location: game.storeUrl,
@@ -148,7 +149,7 @@ async function listExistingEvents(calendar: calendar_v3.Calendar, calendarId: st
       calendarId,
       pageToken,
       maxResults: 2500,
-      showDeleted: false,
+      showDeleted: true,
       singleEvents: true
     });
 
@@ -157,6 +158,28 @@ async function listExistingEvents(calendar: calendar_v3.Calendar, calendarId: st
   } while (pageToken);
 
   return items.filter((event) => event.id?.startsWith("steamapp"));
+}
+
+function getGoogleErrorStatus(error: unknown) {
+  if (!error || typeof error !== "object") {
+    return undefined;
+  }
+
+  if ("code" in error && typeof error.code === "number") {
+    return error.code;
+  }
+
+  if (
+    "response" in error &&
+    error.response &&
+    typeof error.response === "object" &&
+    "status" in error.response &&
+    typeof error.response.status === "number"
+  ) {
+    return error.response.status;
+  }
+
+  return undefined;
 }
 
 export async function syncWishlistToGoogleCalendar({
@@ -179,7 +202,11 @@ export async function syncWishlistToGoogleCalendar({
   const calendar = getGoogleCalendar(oauth);
   const targetCalendar = await findOrCreateCalendar(calendar);
   const existingEvents = await listExistingEvents(calendar, targetCalendar.id);
-  const existingEventIds = new Set(existingEvents.map((event) => event.id).filter(Boolean) as string[]);
+  const existingEventsById = new Map(
+    existingEvents
+      .filter((event): event is calendar_v3.Schema$Event & { id: string } => Boolean(event.id))
+      .map((event) => [event.id, event])
+  );
   const desiredEventIds = new Set<string>();
 
   let created = 0;
@@ -201,7 +228,7 @@ export async function syncWishlistToGoogleCalendar({
       capsuleUrl: game.capsuleUrl
     });
 
-    if (existingEventIds.has(eventId)) {
+    if (existingEventsById.has(eventId)) {
       await calendar.events.update({
         calendarId: targetCalendar.id,
         eventId,
@@ -211,17 +238,32 @@ export async function syncWishlistToGoogleCalendar({
       continue;
     }
 
-    await calendar.events.insert({
-      calendarId: targetCalendar.id,
-      requestBody
-    });
-    created += 1;
+    try {
+      await calendar.events.insert({
+        calendarId: targetCalendar.id,
+        requestBody
+      });
+      created += 1;
+    } catch (error) {
+      if (getGoogleErrorStatus(error) !== 409) {
+        throw error;
+      }
+
+      // Another sync may have inserted the same deterministic ID after our list request.
+      // Updating also restores a recently deleted event that Google still keeps as cancelled.
+      await calendar.events.update({
+        calendarId: targetCalendar.id,
+        eventId,
+        requestBody
+      });
+      updated += 1;
+    }
   }
 
   let deleted = 0;
 
   for (const event of existingEvents) {
-    if (!event.id || desiredEventIds.has(event.id)) {
+    if (!event.id || event.status === "cancelled" || desiredEventIds.has(event.id)) {
       continue;
     }
 
